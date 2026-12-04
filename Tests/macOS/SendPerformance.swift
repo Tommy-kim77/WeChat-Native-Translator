@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Translation
 
 final class SendFixture: URLProtocol {
     static let lock = NSLock()
@@ -13,11 +14,18 @@ final class SendFixture: URLProtocol {
     static var uploads = 0
     static var messageReads = 0
     static var published = false
+    static var acceptAfter: ContinuousClock.Instant?
+    static var timeOutPost = false
+    static var timeOutCheck = false
+    static var receiptLookups = 0
+    static var sentText: String?
 
     static func reset(_ values: [String]) {
         lock.lock(); defer { lock.unlock() }
         states = values; checks = 0; keys = []; sendCount = 0; failure = false; wrongID = false
         wrongDestination = false; uploads = 0; messageReads = 0; published = false
+        acceptAfter = nil; timeOutPost = false; timeOutCheck = false
+        receiptLookups = 0; sentText = nil
     }
     func payload() -> [String: Any] {
         var data = request.httpBody ?? Data()
@@ -48,12 +56,23 @@ final class SendFixture: URLProtocol {
             result = ["items": Self.published ? [["id": "accepted-message", "threadId": "fixture-room", "type": 1,
                 "direction": "outgoing", "body": "Synthetic sent message"]] : []]
         } else if path.contains("/sends") || path.contains("/jobs/") {
-            let media = path.contains("/jobs/") || (post && payload()["sourceId"] != nil)
+            let body = post ? payload() : [:]
+            let media = path.contains("/jobs/") || body["sourceId"] != nil
             if post {
                 Self.sendCount += 1
                 Self.keys.append(request.value(forHTTPHeaderField: "Idempotency-Key") ?? "")
+                Self.sentText = body["text"] as? String
+            } else if path.hasSuffix("/by-idempotency-key") {
+                Self.receiptLookups += 1
             } else { Self.checks += 1 }
-            let state = Self.states.count > 1 ? Self.states.removeFirst() : Self.states.first ?? "accepted"
+            let state: String
+            if let acceptAfter = Self.acceptAfter { state = .now >= acceptAfter ? "accepted" : "queued" }
+            else { state = Self.states.count > 1 ? Self.states.removeFirst() : Self.states.first ?? "accepted" }
+            if (post && Self.timeOutPost) || (!post && Self.timeOutCheck) {
+                if post { Self.timeOutPost = false } else { Self.timeOutCheck = false }
+                client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+                return
+            }
             if media {
                 result = ["id": Self.wrongID ? "wrong-job" : "file-job", "accountId": "fixture", "kind": "send",
                           "state": state, "sourceId": "source", "threadId": Self.wrongDestination ? "wrong-room" : "fixture-room", "retryable": false]
@@ -184,6 +203,64 @@ final class SendFixture: URLProtocol {
         while model.messages.isEmpty && clock.now < visibleStart + .seconds(1) { try await Task.sleep(for: .milliseconds(20)) }
         print("METRIC accepted → visible in actual ChatView: \(visibleStart.duration(to: clock.now))")
         check(model.messages.last?.id == "accepted-message", "accepted send refreshes actual chat view without waiting two seconds")
+
+        SendFixture.reset(["queued"])
+        let completionStart = clock.now
+        let acceptedAt = completionStart + .milliseconds(1720)
+        SendFixture.acceptAfter = acceptedAt
+        model.updateDraft("Typical delayed reply", edit: nil, in: "fixture-room")
+        await model.submitComposer()
+        print("METRIC extra delay after 1.72 second engine reply: \(acceptedAt.duration(to: clock.now))")
+        check(model.status.key == "위챗에서 전송을 수락했습니다." && acceptedAt.duration(to: clock.now) < .milliseconds(500),
+              "common engine response is recognized without another one-second polling wait")
+
+        SendFixture.reset(["queued"])
+        SendFixture.acceptAfter = clock.now + .milliseconds(8950)
+        SendFixture.timeOutCheck = true
+        model.automaticTranslationEnabled = true
+        model.outgoing = .english
+        model.updateDraft("test", edit: nil, in: "fixture-room")
+        check(!model.shouldTranslateOnEnter, "English input with English target sends without translation")
+        let delayed = Task { await model.submitComposer() }
+        try await Task.sleep(for: .milliseconds(350))
+        func editor(in view: NSView) -> NSTextView? {
+            if let text = view as? NSTextView, text.accessibilityLabel() == model.interfaceLanguage.label("위챗 초안") { return text }
+            return view.subviews.lazy.compactMap { editor(in: $0) }.first
+        }
+        let clearedWhileQueued = model.draft.isEmpty && window.contentView.flatMap { editor(in: $0)?.string } == ""
+        await delayed.value
+        print("DELAYED clear at 350ms: \(clearedWhileQueued), clear after confirmation: \(model.draft.isEmpty)")
+        check(clearedWhileQueued && model.draft.isEmpty && SendFixture.sendCount == 1 && SendFixture.sentText == "test"
+              && model.status.key == "위챗에서 전송을 수락했습니다.",
+              "English Enter clears the input on durable queue receipt and confirms a send after 8.9 seconds")
+
+        SendFixture.reset(["queued", "submitting", "accepted"])
+        SendFixture.timeOutPost = true
+        model.updateDraft("청구서를 보내주세요.", edit: nil, in: "fixture-room")
+        await model.submitComposer()
+        let translation = TranslationSession(installedSource: Locale.Language(identifier: "ko"), target: Locale.Language(identifier: "en"))
+        await model.runTranslation(translation, generation: model.translationGeneration)
+        check(model.preview != nil && SendFixture.sendCount == 0, "Korean input first creates the English preview")
+        model.updatePreview("Please send the invoice.", edit: nil, in: "fixture-room")
+        await model.submitComposer()
+        check(SendFixture.receiptLookups == 1 && SendFixture.sendCount == 1 && SendFixture.sentText == "Please send the invoice."
+              && model.draft.isEmpty && model.preview == nil && model.status.key == "위챗에서 전송을 수락했습니다.",
+              "translated send recovers a timed-out POST by its original receipt and clears both fields")
+
+        SendFixture.reset(["queued", "submitting", "failed"])
+        model.updateDraft("Queued rejection", edit: nil, in: "fixture-room")
+        await model.submitComposer()
+        check(model.draft == "Queued rejection" && model.status.key == "전송 실패 · %@", "rejected queued send restores its original draft")
+        SendFixture.reset(["queued", "submitting", "failed"])
+        model.updateDraft("First draft", edit: nil, in: "fixture-room")
+        let rejected = Task { await model.submitComposer() }
+        try await Task.sleep(for: .milliseconds(150))
+        model.updateDraft("New draft", edit: nil, in: "fixture-room")
+        await rejected.value
+        check(model.draft == "New draft" && model.hasInterruptedTextSend, "late failure keeps new writing and offers to restore the previous draft")
+        model.updateDraft("", edit: nil, in: "fixture-room")
+        model.restoreInterruptedText(in: "fixture-room")
+        check(model.draft == "First draft" && !model.hasInterruptedTextSend, "previous draft can be restored after clearing the new draft")
         window.orderOut(nil); window.contentView = nil
         print("All send performance checks passed with synthetic responses. No real account was used.")
     }

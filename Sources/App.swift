@@ -24,6 +24,13 @@ struct PendingAttachment {
     var job: String?
 }
 
+private struct InterruptedTextSend {
+    let draft: MessageDraft
+    let preview: MessageDraft?
+    let target: Language
+    let quote: Message?
+}
+
 private enum AvatarRequest: Hashable {
     case group(String)
     case person(String, group: String?)
@@ -75,7 +82,10 @@ final class ChatModel: ObservableObject {
     @Published private(set) var acknowledgedVersions: [String: String] = [:]
     @Published private(set) var composerDraft = MessageDraft() { didSet { if composerDraft != oldValue { previewDraft = nil } } }
     var draft: String { composerDraft.text }
-    @Published var sending = false
+    @Published private var sendingRooms: Set<String> = []
+    var sending: Bool { selection.map { sendingRooms.contains($0) } ?? false }
+    @Published private var interruptedTextSends: [String: [InterruptedTextSend]] = [:]
+    var hasInterruptedTextSend: Bool { selection.flatMap { interruptedTextSends[$0]?.isEmpty } == false }
     @Published private(set) var messageRefreshVersion = 0
     var messageWatchID: String { "\(selection ?? ""):\(messageRefreshVersion)" }
     private var rapidRefreshRoom: String?
@@ -157,7 +167,7 @@ final class ChatModel: ObservableObject {
     private var cacheOrder: [String] = []
     private var warmingHistory: Task<Void, Never>?
     private var lastRoomSwitch = Date.distantPast
-    private var sendKeys: [String: (request: TextSendRequest, key: String)] = [:]
+    private var sendKeys: [String: (request: TextSendRequest, key: String, id: String?)] = [:]
     private var registeredEnglish: [String: String] = [:]
     private var visibleAvatarRooms: Set<String> = []
     private var pendingAvatars: [AvatarRequest] = []
@@ -313,7 +323,7 @@ final class ChatModel: ObservableObject {
     func isRoomRemoved(_ id: String) -> Bool { removedRoomNames[id] != nil }
 
     func canRemoveRoom(_ id: String) -> Bool {
-        account != nil && !sending && !sendingFiles.contains(id) && !isRoomRemoved(id)
+        account != nil && !sendingRooms.contains(id) && !sendingFiles.contains(id) && !isRoomRemoved(id)
     }
 
     func removeRoomFromList(_ room: Room) {
@@ -456,7 +466,9 @@ final class ChatModel: ObservableObject {
         if case ConnectionError.response(let code, let reason) = error,
            code == 401 || ["needs_login", "not_authenticated"].contains(reason ?? "") {
             disconnectForLogin()
-        } else { status = UIMessage(error: error) }
+        } else if (error as? URLError)?.code != .timedOut {
+            status = UIMessage(error: error)
+        }
     }
 
     private func rememberMessages(_ latest: [Message], in room: String) {
@@ -506,7 +518,8 @@ final class ChatModel: ObservableObject {
                 let listed = rooms.first { $0.id == room }
                 let visible = NSApp.isActive && NSApp.keyWindow != nil
                 let boundary: Room?
-                if visible, listed.map({ unreadCount(for: $0) > 0 }) != false {
+                if visible, !(rapidRefreshRoom == room && ContinuousClock.now < rapidRefreshUntil),
+                   listed.map({ unreadCount(for: $0) > 0 }) != false {
                     boundary = try? await backend.thread(account.id, room)
                 } else { boundary = nil }
                 try Task.checkCancellation()
@@ -936,7 +949,7 @@ final class ChatModel: ObservableObject {
     }
 
     func select(_ room: String?) {
-        guard room != selection, !sending else { return }
+        guard room != selection else { return }
         if let room, isRoomRemoved(room) { return }
         if let selection { drafts[selection] = composerDraft }
         lastRoomSwitch = Date()
@@ -1065,36 +1078,80 @@ final class ChatModel: ObservableObject {
     }
 
     func send() async {
-        guard canSend, let account, let selection else { return }
+        guard canSend, let account, let room = selection else { return }
         let source = composerDraft
+        let preview = confirmedPreview
         let quote = quotedMessage
         if let quote, isRecalled(quote) {
             status = UIMessage("회수된 메시지입니다. 인용을 취소한 뒤 전송하세요.")
             return
         }
-        guard let request = (confirmedPreview ?? source).request(for: selection, quote: quote?.quoteReference) else { return }
-        sending = true
-        defer { sending = false }
-        let key = sendKeys[selection].flatMap { $0.request == request ? $0.key : nil } ?? UUID().uuidString
-        sendKeys[selection] = (request, key)
+        guard let request = (preview ?? source).request(for: room, quote: quote?.quoteReference) else { return }
+        let snapshot = InterruptedTextSend(draft: source, preview: preview, target: outgoing, quote: quote)
+        sendingRooms.insert(room)
+        defer { sendingRooms.remove(room) }
+        let previous = sendKeys[room].flatMap { $0.request == request ? $0 : nil }
+        let key = previous?.key ?? UUID().uuidString
+        sendKeys[room] = (request, key, previous?.id)
+        var cleared = false
         do {
-            let started = try await backend.send(account.id, request: request, key: key)
-            guard started.destination == selection else { throw ConnectionError.invalidResponse }
+            let started: Send
+            if let id = previous?.id { started = try await backend.checkSend(account.id, id) }
+            else { started = try await backend.send(account.id, request: request, key: key) }
+            guard !started.id.isEmpty, started.destination == room, previous?.id == nil || started.id == previous?.id else {
+                throw ConnectionError.invalidResponse
+            }
+            sendKeys[room] = (request, key, started.id)
+            if started.active || started.state == "accepted" {
+                // The engine has saved the request. Free the composer while waiting for WeChat.
+                if selection == room, composerDraft == source {
+                    composerDraft = MessageDraft()
+                    cleared = true
+                } else if selection != room, drafts[room] == source {
+                    drafts[room] = MessageDraft()
+                    cleared = true
+                }
+                if cleared, quotedMessages[room] == quote { quotedMessages[room] = nil }
+            }
+            if started.active, selection == room { status = UIMessage("위챗 전송 확인 중…") }
             let sent = try await backend.waitForSend(account.id, initial: started)
-            guard sent.destination == selection else { throw ConnectionError.invalidResponse }
             switch sent.state {
             case "accepted":
-                if composerDraft == source { composerDraft = MessageDraft() }
-                if quotedMessages[selection] == quote { quotedMessages[selection] = nil }
-                sendKeys[selection] = nil
-                status = UIMessage("위챗에서 전송을 수락했습니다.")
-                refreshAfterSend(in: selection)
+                sendKeys[room] = nil
+                if selection == room { status = UIMessage("위챗에서 전송을 수락했습니다.") }
+                refreshAfterSend(in: room)
             case "failed", "cancelled":
-                sendKeys[selection] = nil
-                status = UIMessage("전송 실패 · %@", sent.errorCode ?? sent.state)
-            default: status = UIMessage("전송 확인 대기 중 · 같은 문장을 다시 누르면 기존 요청의 결과를 확인합니다.")
+                sendKeys[room] = nil
+                keepInterrupted(snapshot, in: room)
+                if selection == room { status = UIMessage("전송 실패 · %@", sent.errorCode ?? sent.state) }
+            default:
+                keepInterrupted(snapshot, in: room)
+                if selection == room { status = UIMessage("전송 확인 대기 중 · 같은 문장을 다시 누르면 기존 요청의 결과를 확인합니다.") }
+                refreshAfterSend(in: room)
             }
-        } catch { status = UIMessage(error: error, prefix: "전송 결과 미확인 · %@") }
+        } catch {
+            keepInterrupted(snapshot, in: room)
+            if selection == room { status = UIMessage(error: error, prefix: "전송 결과 미확인 · %@") }
+        }
+    }
+
+    private func keepInterrupted(_ snapshot: InterruptedTextSend, in room: String) {
+        let current = selection == room ? composerDraft : drafts[room]
+        guard current != snapshot.draft else { return }
+        interruptedTextSends[room, default: []].append(snapshot)
+        if selection == room, composerDraft.text.isEmpty { restoreInterruptedText(in: room) }
+    }
+
+    func restoreInterruptedText(in room: String) {
+        guard selection == room, composerDraft.text.isEmpty,
+              let snapshot = interruptedTextSends[room]?.first else { return }
+        interruptedTextSends[room]?.removeFirst()
+        composerDraft = snapshot.draft
+        if let quote = snapshot.quote, quotedMessages[room] == nil, !isRecalled(quote) { quotedMessages[room] = quote }
+        if let preview = snapshot.preview, outgoing == snapshot.target {
+            previewSource = (snapshot.draft, room, snapshot.target)
+            previewDraft = preview
+            }
     }
 
     func setQuote(_ message: Message?, in room: String) {
@@ -1642,6 +1699,10 @@ struct ChatView: View {
                 }.font(.caption)
             }
             if let query = mentionQuery { mentionPicker(room: room, query: query) }
+            if model.hasInterruptedTextSend {
+                Button(language.label("이전 메시지 초안 복원")) { model.restoreInterruptedText(in: room) }
+                    .buttonStyle(.link).disabled(!model.draft.isEmpty || model.sending)
+            }
             MessageComposer(text: model.draft, label: language.label("위챗 초안"), placement: composerPlacement,
                             onEdit: { text, edit, caret in
                 guard model.selection == room else { return }

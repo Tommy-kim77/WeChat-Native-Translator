@@ -147,18 +147,30 @@ struct Operation: Decodable {
     let state: String
     let result: Result?
 }
-struct Send: Decodable { let id: String; let destination: String; let state: String; let errorCode: String? }
+struct Send: Decodable {
+    let id: String
+    let destination: String
+    let state: String
+    let errorCode: String?
+    var active: Bool { state == "queued" || state == "submitting" }
+}
 
 /// Check short operations promptly, then back off while the engine is still working.
 private struct SendPolling {
     private var attempt = 0
-    mutating func pause(until deadline: ContinuousClock.Instant) async throws {
+    mutating func pause(until deadline: ContinuousClock.Instant, quick: Bool = false) async throws {
         let intervals: [Duration] = [.milliseconds(100), .milliseconds(150), .milliseconds(250),
                                      .milliseconds(400), .milliseconds(650), .seconds(1)]
+        let interval: Duration
+        if quick && (2..<15).contains(attempt) {
+            interval = .milliseconds(200)
+        } else {
+            interval = intervals[min(attempt, intervals.count - 1)]
+        }
         let remaining = ContinuousClock.now.duration(to: deadline)
         try Task.checkCancellation()
         if remaining > .zero {
-            try await Task.sleep(for: min(intervals[min(attempt, intervals.count - 1)], remaining))
+            try await Task.sleep(for: min(interval, remaining))
         }
         attempt += 1
     }
@@ -409,8 +421,28 @@ final class Backend {
 
     func send(_ account: String, request: TextSendRequest, key: String) async throws -> Send {
         let body = try JSONEncoder().encode(request)
-        let bytes = try await data("/accounts/\(part(account))/sends", method: "POST", key: key, encodedBody: body)
-        return try JSONDecoder().decode(Send.self, from: bytes)
+        do {
+            let bytes = try await data("/accounts/\(part(account))/sends", method: "POST", key: key, encodedBody: body)
+            return try JSONDecoder().decode(Send.self, from: bytes)
+        } catch let error as URLError where error.code == .timedOut || error.code == .networkConnectionLost {
+            // The POST may have reached the engine. Recover its receipt without submitting again.
+            let path = "/accounts/\(part(account))/sends/by-idempotency-key?key=\(part(key))"
+            let deadline = ContinuousClock.now + .seconds(10)
+            var polling = SendPolling()
+            while ContinuousClock.now < deadline {
+                do { return try await decode(Send.self, path) }
+                catch ConnectionError.response(404, _) { }
+                catch where Self.canRetrySendRead(error) { }
+                try await polling.pause(until: deadline)
+            }
+            throw error
+        }
+    }
+
+    private static func canRetrySendRead(_ error: Error) -> Bool {
+        if let error = error as? URLError { return [.timedOut, .networkConnectionLost, .cannotConnectToHost].contains(error.code) }
+        if case ConnectionError.response(let code, _) = error { return code == 408 || (500..<600).contains(code) }
+        return false
     }
 
     func checkSend(_ account: String, _ id: String) async throws -> Send {
@@ -421,11 +453,14 @@ final class Backend {
         guard !initial.id.isEmpty, !initial.destination.isEmpty else { throw ConnectionError.invalidResponse }
         var sent = initial
         var polling = SendPolling()
-        let deadline = ContinuousClock.now + .seconds(8)
-        while ["queued", "submitting"].contains(sent.state), ContinuousClock.now < deadline {
-            try await polling.pause(until: deadline)
-            sent = try await checkSend(account, initial.id)
-            guard sent.id == initial.id, sent.destination == initial.destination else { throw ConnectionError.invalidResponse }
+        let deadline = ContinuousClock.now + .seconds(30)
+        while sent.active, ContinuousClock.now < deadline {
+            try await polling.pause(until: deadline, quick: true)
+            do {
+                let checked = try await checkSend(account, initial.id)
+                guard checked.id == initial.id, checked.destination == initial.destination else { throw ConnectionError.invalidResponse }
+                sent = checked
+            } catch where Self.canRetrySendRead(error) { }
         }
         return sent
     }

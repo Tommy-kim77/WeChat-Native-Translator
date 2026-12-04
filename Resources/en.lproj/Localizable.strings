@@ -187,3 +187,5 @@
 "Enter: 전송 · Shift+Enter: 줄바꿈" = "Enter to send · Shift+Enter for a new line";
 "파일 업로드 중…" = "Uploading file…";
 "위챗으로 파일 전송 중…" = "Sending file to WeChat…";
+"위챗 전송 확인 중…" = "Waiting for WeChat to confirm…";
+"이전 메시지 초안 복원" = "Restore previous draft";
