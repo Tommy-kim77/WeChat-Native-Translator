@@ -149,6 +149,21 @@ struct Operation: Decodable {
 }
 struct Send: Decodable { let id: String; let destination: String; let state: String; let errorCode: String? }
 
+/// Check short operations promptly, then back off while the engine is still working.
+private struct SendPolling {
+    private var attempt = 0
+    mutating func pause(until deadline: ContinuousClock.Instant) async throws {
+        let intervals: [Duration] = [.milliseconds(100), .milliseconds(150), .milliseconds(250),
+                                     .milliseconds(400), .milliseconds(650), .seconds(1)]
+        let remaining = ContinuousClock.now.duration(to: deadline)
+        try Task.checkCancellation()
+        if remaining > .zero {
+            try await Task.sleep(for: min(intervals[min(attempt, intervals.count - 1)], remaining))
+        }
+        attempt += 1
+    }
+}
+
 struct MediaAsset: Decodable {
     let id: String
     let accountId: String
@@ -402,11 +417,26 @@ final class Backend {
         try await decode(Send.self, "/accounts/\(part(account))/sends/\(part(id))")
     }
 
-    func upload(_ account: String, file: URL) async throws -> String {
+    func waitForSend(_ account: String, initial: Send) async throws -> Send {
+        guard !initial.id.isEmpty, !initial.destination.isEmpty else { throw ConnectionError.invalidResponse }
+        var sent = initial
+        var polling = SendPolling()
+        let deadline = ContinuousClock.now + .seconds(8)
+        while ["queued", "submitting"].contains(sent.state), ContinuousClock.now < deadline {
+            try await polling.pause(until: deadline)
+            sent = try await checkSend(account, initial.id)
+            guard sent.id == initial.id, sent.destination == initial.destination else { throw ConnectionError.invalidResponse }
+        }
+        return sent
+    }
+
+    func upload(_ account: String, file: URL, onPrepared: () -> Void = {}) async throws -> String {
         struct Source: Decodable { let id: String }
         let boundary = UUID().uuidString
         let body = try await Task.detached(priority: .userInitiated) { try Self.multipart(file, boundary: boundary) }.value
         defer { try? FileManager.default.removeItem(at: body.deletingLastPathComponent()) }
+        try Task.checkCancellation()
+        onPrepared()
         var request = try authorizedRequest("/accounts/\(part(account))/uploads", method: "POST")
         request.timeoutInterval = 120
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
@@ -427,11 +457,15 @@ final class Backend {
     func waitForMedia(_ account: String, initial: MediaJob) async throws -> MediaJob {
         guard initial.accountId == account else { throw ConnectionError.invalidResponse }
         var job = initial
+        var polling = SendPolling()
         let deadline = ContinuousClock.now + .seconds(150)
         while job.active && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .seconds(1))
+            try await polling.pause(until: deadline)
             job = try await mediaJob(account, initial.id)
-            guard job.accountId == account, job.id == initial.id, job.kind == initial.kind else { throw ConnectionError.invalidResponse }
+            guard job.accountId == account, job.id == initial.id, job.kind == initial.kind,
+                  initial.threadId == nil || job.threadId == initial.threadId,
+                  initial.sourceId == nil || job.sourceId == initial.sourceId,
+                  initial.assetId == nil || job.assetId == initial.assetId else { throw ConnectionError.invalidResponse }
         }
         return job
     }

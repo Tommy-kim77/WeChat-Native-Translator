@@ -76,6 +76,10 @@ final class ChatModel: ObservableObject {
     @Published private(set) var composerDraft = MessageDraft() { didSet { if composerDraft != oldValue { previewDraft = nil } } }
     var draft: String { composerDraft.text }
     @Published var sending = false
+    @Published private(set) var messageRefreshVersion = 0
+    var messageWatchID: String { "\(selection ?? ""):\(messageRefreshVersion)" }
+    private var rapidRefreshRoom: String?
+    private var rapidRefreshUntil = ContinuousClock.now
     @Published private(set) var attachments: [String: PendingAttachment] = [:]
     @Published private(set) var sendingFiles: Set<String> = []
     @Published private(set) var downloading: Set<String> = []
@@ -536,8 +540,18 @@ final class ChatModel: ObservableObject {
                     reportConnectionError(error)
                 }
             }
-            try? await Task.sleep(for: .seconds(2))
+            let interval: Duration = rapidRefreshRoom == room && ContinuousClock.now < rapidRefreshUntil
+                ? .milliseconds(200) : .seconds(2)
+            try? await Task.sleep(for: interval)
         }
+    }
+
+    private func refreshAfterSend(in room: String) {
+        guard selection == room else { return }
+        rapidRefreshRoom = room
+        rapidRefreshUntil = .now + .seconds(2)
+        // Restart only the polling task; preserve the chat view and its scroll position.
+        messageRefreshVersion &+= 1
     }
 
     func refreshDirectory() async {
@@ -1064,11 +1078,9 @@ final class ChatModel: ObservableObject {
         let key = sendKeys[selection].flatMap { $0.request == request ? $0.key : nil } ?? UUID().uuidString
         sendKeys[selection] = (request, key)
         do {
-            var sent = try await backend.send(account.id, request: request, key: key)
-            for _ in 0..<10 where sent.state == "queued" || sent.state == "submitting" {
-                try await Task.sleep(for: .milliseconds(650))
-                sent = try await backend.checkSend(account.id, sent.id)
-            }
+            let started = try await backend.send(account.id, request: request, key: key)
+            guard started.destination == selection else { throw ConnectionError.invalidResponse }
+            let sent = try await backend.waitForSend(account.id, initial: started)
             guard sent.destination == selection else { throw ConnectionError.invalidResponse }
             switch sent.state {
             case "accepted":
@@ -1076,6 +1088,7 @@ final class ChatModel: ObservableObject {
                 if quotedMessages[selection] == quote { quotedMessages[selection] = nil }
                 sendKeys[selection] = nil
                 status = UIMessage("위챗에서 전송을 수락했습니다.")
+                refreshAfterSend(in: selection)
             case "failed", "cancelled":
                 sendKeys[selection] = nil
                 status = UIMessage("전송 실패 · %@", sent.errorCode ?? sent.state)
@@ -1169,8 +1182,13 @@ final class ChatModel: ObservableObject {
         panel.allowsMultipleSelection = false
         panel.begin { [weak self] response in
             guard let self, response == .OK, let file = panel.url else { return }
-            self.attachments[selection] = PendingAttachment(file: file)
+            self.attachFile(file, in: selection)
         }
+    }
+
+    func attachFile(_ file: URL, in room: String) {
+        guard !sendingFiles.contains(room) else { return }
+        attachments[room] = PendingAttachment(file: file)
     }
 
     func removeFile(_ room: String) {
@@ -1186,10 +1204,13 @@ final class ChatModel: ObservableObject {
             let source: String
             if let previous = file.source { source = previous }
             else {
-                source = try await backend.upload(account.id, file: file.file)
+                source = try await backend.upload(account.id, file: file.file) {
+                    self.status = UIMessage("파일 업로드 중…")
+                }
                 file.source = source
                 attachments[room] = file
             }
+            status = UIMessage("위챗으로 파일 전송 중…")
             let started: MediaJob
             if let job = file.job { started = try await backend.mediaJob(account.id, job) }
             else { started = try await backend.sendFile(account.id, room: room, source: source, key: file.key) }
@@ -1203,6 +1224,7 @@ final class ChatModel: ObservableObject {
             case "accepted":
                 attachments[room] = nil
                 status = UIMessage("위챗에서 파일 전송을 수락했습니다.")
+                refreshAfterSend(in: room)
             case "failed", "cancelled", "expired", "unsupported":
                 attachments[room] = PendingAttachment(file: file.file)
                 status = UIMessage("파일 전송 실패 · %@", result.reason ?? result.state)
@@ -1581,7 +1603,7 @@ struct ChatView: View {
         }
         .frame(minWidth: 515, maxWidth: .infinity, maxHeight: .infinity)
         .background(MacWeChatStyle.surface)
-        .task(id: model.selection) {
+        .task(id: model.messageWatchID) {
             if let room = model.selection { await model.watchMessages(in: room) }
         }
         .task(id: model.selection) {

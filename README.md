@@ -7,9 +7,9 @@ An independent WeChat client for macOS and Windows with built-in translation. It
 | 운영체제 | 지원 환경 | 실행 파일 | 안내 |
 | --- | --- | --- | --- |
 | Windows v0.1.36 | Windows 10/11 x64 | [Windows EXE 다운로드](https://github.com/Tommy-kim77/WeChat-Native-Translator/releases/download/windows-v0.1.36/WeChat-Native-Translator-Windows-v0.1.36-x64.exe) | [Windows 사용 방법](#windows-v0136-사용-방법) |
-| macOS v0.2.12 | Apple Silicon, macOS 15 이상 | [macOS ZIP 다운로드](https://github.com/Tommy-kim77/WeChat-Native-Translator/releases/download/macos-v0.2.12/WeChat-Native-Translator-v0.2.12-macOS.zip) | [macOS 릴리스](https://github.com/Tommy-kim77/WeChat-Native-Translator/releases/tag/macos-v0.2.12) |
+| macOS v0.2.13 | Apple Silicon, macOS 15 이상 | [macOS ZIP 다운로드](https://github.com/Tommy-kim77/WeChat-Native-Translator/releases/download/macos-v0.2.13/WeChat-Native-Translator-v0.2.13-macOS.zip) | [macOS 릴리스](https://github.com/Tommy-kim77/WeChat-Native-Translator/releases/tag/macos-v0.2.13) |
 
-[macOS v0.2.12 소스](https://github.com/Tommy-kim77/WeChat-Native-Translator/tree/codex/release/v0.2.12) · [Windows v0.1.36 소스](https://github.com/Tommy-kim77/WeChat-Native-Translator/tree/codex/windows/v0.1.36/windows)
+[macOS v0.2.13 소스](https://github.com/Tommy-kim77/WeChat-Native-Translator/tree/codex/release/v0.2.13) · [Windows v0.1.36 소스](https://github.com/Tommy-kim77/WeChat-Native-Translator/tree/codex/windows/v0.1.36/windows)
 
 ## Windows v0.1.36 사용 방법
 
@@ -34,7 +34,7 @@ Windows 릴리스 페이지의 **Assets**에서도 동일한 EXE를 받을 수 �
 
 ## Build on macOS
 
-Version 0.2.12 targets Apple Silicon and macOS 15 or later. Install the Xcode command-line tools and obtain the Apple Silicon `wx` binary from [Agent WeChat v2.3.0](https://github.com/thisnick/agent-wechat/releases/tag/v2.3.0). Follow the upstream [binary verification instructions](https://thisnick.github.io/agent-wechat/setup/install/) and make the downloaded file executable. From this directory run:
+Version 0.2.13 targets Apple Silicon and macOS 15 or later. Install the Xcode command-line tools and obtain the Apple Silicon `wx` binary from [Agent WeChat v2.3.0](https://github.com/thisnick/agent-wechat/releases/tag/v2.3.0). Follow the upstream [binary verification instructions](https://thisnick.github.io/agent-wechat/setup/install/) and make the downloaded file executable. From this directory run:
 
 ```sh
 bash build.sh /absolute/path/to/wx-v2.3.0-darwin-arm64
@@ -66,6 +66,10 @@ Mac 창의 빨간 닫기 버튼은 창을 Dock으로 최소화합니다. 앱을 
 
 Apple 번역이 기본값입니다. DeepL을 사용하려면 **언어 설정 → 번역 엔진**에서 DeepL을 선택하고 본인의 DeepL API 키를 확인·저장하세요. 키는 macOS 키체인에 저장됩니다. DeepL을 선택한 동안 번역하는 텍스트는 DeepL 서버로 전송되며 API 사용량이 차감됩니다.
 
-macOS v0.2.12에서는 한·중·영 입력이 전송 언어와 같으면 Enter 한 번으로 전송합니다. `OK`, `Hi`, `Invoice` 같은 짧은 영어도 영어로 처리하며, 같은 언어 전송에는 번역 API나 DeepL 키가 필요하지 않습니다. 번역 아이콘으로 미리보기를 직접 만들고 수정한 경우에는 수정한 내용을 전송합니다.
+macOS v0.2.13에서는 한·중·영 입력이 전송 언어와 같으면 Enter 한 번으로 전송합니다. `OK`, `Hi`, `Invoice` 같은 짧은 영어도 영어로 처리하며, 같은 언어 전송에는 번역 API나 DeepL 키가 필요하지 않습니다. 번역 아이콘으로 미리보기를 직접 만들고 수정한 경우에는 수정한 내용을 전송합니다.
 
 Windows의 같은 언어 즉시 전송 수정은 [작업 브랜치](https://github.com/Tommy-kim77/WeChat-Native-Translator/tree/codex/windows/same-language-enter/windows)에 등록되어 있습니다. Windows v0.1.37 실행 검증과 배포는 대기 중이며, 현재 다운로드 가능한 Windows 릴리스는 v0.1.36입니다.
+
+macOS v0.2.13에서는 메시지와 파일 전송 결과를 초기에 0.1초부터 확인하고, 오래 걸리는 작업은 점차 확인 간격을 늘립니다. 전송 성공 후 대화 화면은 즉시 새로 읽으며, 위챗 메시지 저장이 조금 늦으면 2초 동안 빠르게 다시 확인합니다. 파일 준비·업로드·위챗 전송 단계를 구분해 표시합니다. 실제 파일 업로드 속도는 파일 크기, 회선과 위챗 서버 처리에 따라 달라집니다.
+
+전송 검증은 `WECHAT_LIVE_MESSAGE_WATCH=1 bash Tests/run-macos.sh Tests/macOS/SendPerformance.swift`, 기존 언어·인증·스크롤 검증은 `bash Tests/run-macos.sh`로 실행합니다. 테스트는 가상 응답을 사용하며 실제 계정에 메시지를 보내지 않습니다.

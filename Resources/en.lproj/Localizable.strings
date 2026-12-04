@@ -185,3 +185,5 @@
 "메시지 입력…" = "Write a message…";
 "읽지 않은 메시지 %@개" = "%@ unread messages";
 "Enter: 전송 · Shift+Enter: 줄바꿈" = "Enter to send · Shift+Enter for a new line";
+"파일 업로드 중…" = "Uploading file…";
+"위챗으로 파일 전송 중…" = "Sending file to WeChat…";

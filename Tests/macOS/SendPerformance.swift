@@ -1,0 +1,190 @@
+import AppKit
+import SwiftUI
+
+final class SendFixture: URLProtocol {
+    static let lock = NSLock()
+    static var states = [String]()
+    static var checks = 0
+    static var keys = [String]()
+    static var sendCount = 0
+    static var failure = false
+    static var wrongID = false
+    static var wrongDestination = false
+    static var uploads = 0
+    static var messageReads = 0
+    static var published = false
+
+    static func reset(_ values: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        states = values; checks = 0; keys = []; sendCount = 0; failure = false; wrongID = false
+        wrongDestination = false; uploads = 0; messageReads = 0; published = false
+    }
+    func payload() -> [String: Any] {
+        var data = request.httpBody ?? Data()
+        if data.isEmpty, let stream = request.httpBodyStream {
+            stream.open(); defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                data.append(buffer, count: count)
+            }
+        }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+    }
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "send-fixture.invalid" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.lock.lock(); defer { Self.lock.unlock() }
+        let path = request.url!.path
+        let post = request.httpMethod == "POST"
+        var result: [String: Any] = ["items": []]
+        var status = 200
+        if path.hasSuffix("/uploads") {
+            Self.uploads += 1
+            result = ["id": "source"]
+        } else if path.hasSuffix("/messages") {
+            Self.messageReads += 1
+            result = ["items": Self.published ? [["id": "accepted-message", "threadId": "fixture-room", "type": 1,
+                "direction": "outgoing", "body": "Synthetic sent message"]] : []]
+        } else if path.contains("/sends") || path.contains("/jobs/") {
+            let media = path.contains("/jobs/") || (post && payload()["sourceId"] != nil)
+            if post {
+                Self.sendCount += 1
+                Self.keys.append(request.value(forHTTPHeaderField: "Idempotency-Key") ?? "")
+            } else { Self.checks += 1 }
+            let state = Self.states.count > 1 ? Self.states.removeFirst() : Self.states.first ?? "accepted"
+            if media {
+                result = ["id": Self.wrongID ? "wrong-job" : "file-job", "accountId": "fixture", "kind": "send",
+                          "state": state, "sourceId": "source", "threadId": Self.wrongDestination ? "wrong-room" : "fixture-room", "retryable": false]
+            } else {
+                result = ["id": Self.wrongID ? "wrong-send" : "text-send", "destination": "fixture-room", "state": state]
+            }
+            if Self.failure { status = 503; result = ["error": ["code": "temporary_failure"]] }
+            else if state == "accepted" { Self.published = true }
+        }
+        let data = try! JSONSerialization.data(withJSONObject: result)
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+@main struct SendPerformance {
+    @MainActor static func check(_ condition: @autoclosure () -> Bool, _ label: String) {
+        guard condition() else { print("FAIL: " + label); exit(1) }
+        print("PASS: " + label)
+    }
+    @MainActor static func main() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SendFixture.self]
+        let backend = Backend(endpoint: "https://send-fixture.invalid/v1", session: URLSession(configuration: configuration))
+        let suite = "wechat.send-performance.synthetic"
+        let preferences = UserDefaults(suiteName: suite)!
+        preferences.removePersistentDomain(forName: suite)
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let model = ChatModel(preferences: preferences, preferredLanguages: ["en"], backend: backend)
+        model.account = Account(id: "fixture", authenticated: true)
+        model.connected = true
+        model.automaticTranslationEnabled = false
+        model.select("fixture-room")
+        SendFixture.reset(["queued", "submitting", "accepted"])
+        model.updateDraft("Synthetic speed check", edit: nil, in: "fixture-room")
+        let clock = ContinuousClock()
+        let textStart = clock.now
+        await model.submitComposer()
+        let textDuration = textStart.duration(to: clock.now)
+        print("METRIC text queued → accepted: \(textDuration)")
+        check(model.draft.isEmpty && SendFixture.sendCount == 1 && SendFixture.checks == 2, "queued text is accepted without duplicate submissions")
+        SendFixture.reset(["running", "running", "accepted"])
+        let media = MediaJob(id: "file-job", accountId: "fixture", kind: "send", state: "queued", sourceId: "source",
+                             threadId: "fixture-room", assetId: nil, reason: nil, retryable: false)
+        let fileStart = clock.now
+        let result = try await backend.waitForMedia("fixture", initial: media)
+        let fileDuration = fileStart.duration(to: clock.now)
+        print("METRIC file queued → accepted: \(fileDuration)")
+        check(result.state == "accepted" && SendFixture.checks == 3, "queued file result is confirmed")
+        if ProcessInfo.processInfo.environment["SEND_BASELINE"] != "1" {
+            check(textDuration < .seconds(1), "short text completion has no fixed 650 ms polling delay")
+            check(fileDuration < .seconds(1), "short file completion has no fixed one-second polling delay")
+        }
+        // Uncertain outcomes must retain the draft and reuse the same idempotency key.
+        SendFixture.reset(["accepted"])
+        SendFixture.failure = true
+        model.updateDraft("Synthetic retry", edit: nil, in: "fixture-room")
+        await model.send()
+        check(model.draft == "Synthetic retry", "HTTP failure preserves the text draft")
+        SendFixture.failure = false
+        await model.send()
+        check(model.draft.isEmpty && SendFixture.keys.count == 2 && Set(SendFixture.keys).count == 1,
+              "uncertain text retry uses the original request key")
+        SendFixture.reset(["failed"])
+        model.updateDraft("Synthetic rejected send", edit: nil, in: "fixture-room")
+        await model.send()
+        check(!model.draft.isEmpty && SendFixture.checks == 0, "terminal failure retains draft and stops polling")
+        SendFixture.reset(["accepted"])
+        SendFixture.wrongID = true
+        do {
+            _ = try await backend.waitForSend("fixture", initial: Send(id: "text-send", destination: "fixture-room", state: "queued", errorCode: nil))
+            check(false, "text job identity must match")
+        } catch ConnectionError.invalidResponse { check(true, "mismatched text job is rejected") }
+        SendFixture.reset(["accepted"])
+        SendFixture.wrongDestination = true
+        do {
+            _ = try await backend.waitForMedia("fixture", initial: media)
+            check(false, "file destination must match")
+        } catch ConnectionError.invalidResponse { check(true, "mismatched file destination is rejected") }
+        SendFixture.reset(["running"])
+        let cancelled = Task { try await backend.waitForMedia("fixture", initial: media) }
+        try await Task.sleep(for: .milliseconds(20))
+        cancelled.cancel()
+        do { _ = try await cancelled.value; check(false, "cancelled poll must stop") }
+        catch is CancellationError { check(SendFixture.checks == 0, "cancellation stops file polling before another request") }
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("synthetic-8MiB.bin")
+        try Data(repeating: 65, count: 8 * 1024 * 1024).write(to: file)
+        SendFixture.reset(["queued", "running", "accepted"])
+        model.attachFile(file, in: "fixture-room")
+        let fileModelStart = clock.now
+        await model.sendFile()
+        print("METRIC 8 MiB local preparation + mocked file send: \(fileModelStart.duration(to: clock.now))")
+        check(model.attachments["fixture-room"] == nil && SendFixture.uploads == 1 && SendFixture.sendCount == 1,
+              "file preparation, upload and queued completion clear the attachment once")
+        SendFixture.reset(["accepted"])
+        SendFixture.failure = true
+        model.attachFile(file, in: "fixture-room")
+        await model.sendFile()
+        check(model.attachments["fixture-room"]?.source == "source", "uncertain file send retains the uploaded source")
+        SendFixture.failure = false
+        await model.sendFile()
+        check(model.attachments["fixture-room"] == nil && SendFixture.uploads == 1 && SendFixture.keys.count == 2 && Set(SendFixture.keys).count == 1,
+              "file retry reuses upload and request key")
+
+        // Exercise the actual ChatView polling task: it must wake from its two-second idle sleep.
+        SendFixture.reset(["queued", "submitting", "accepted"])
+        model.updateDraft("", edit: nil, in: "fixture-room")
+        model.rooms = [Room(id: "fixture-room", displayName: "Synthetic speed", unreadCount: 0)]
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 1000, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = NSHostingView(rootView: ChatView(model: model))
+        window.makeKeyAndOrderFront(nil)
+        let watchDeadline = clock.now + .seconds(3)
+        while SendFixture.messageReads == 0 && clock.now < watchDeadline { try await Task.sleep(for: .milliseconds(20)) }
+        check(SendFixture.messageReads > 0 && model.messages.isEmpty, "actual chat view starts its idle message watcher")
+        try await Task.sleep(for: .milliseconds(100))
+        model.updateDraft("Synthetic live view send", edit: nil, in: "fixture-room")
+        await model.send()
+        let visibleStart = clock.now
+        while model.messages.isEmpty && clock.now < visibleStart + .seconds(1) { try await Task.sleep(for: .milliseconds(20)) }
+        print("METRIC accepted → visible in actual ChatView: \(visibleStart.duration(to: clock.now))")
+        check(model.messages.last?.id == "accepted-message", "accepted send refreshes actual chat view without waiting two seconds")
+        window.orderOut(nil); window.contentView = nil
+        print("All send performance checks passed with synthetic responses. No real account was used.")
+    }
+}
