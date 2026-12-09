@@ -174,6 +174,7 @@ final class ChatModel: ObservableObject {
     private var activeAvatars: Set<AvatarRequest> = []
     private var avatarAttempts: [AvatarRequest: Date] = [:]
     private var lastDirectoryRead = Date.distantPast
+    private var roomListCheckpoint: (account: String, cursor: String, refreshed: ContinuousClock.Instant)?
     private var readingDirectory = false
     private var requestedGroupNames: Set<String> = []
     private var syncingDirectory = false
@@ -443,8 +444,7 @@ final class ChatModel: ObservableObject {
             }
             if connected, let account {
                 do {
-                    let newRooms = try await backend.rooms(account.id)
-                    if rooms != newRooms { rooms = newRooms }
+                    try await refreshRoomList(account.id)
                     if status.key == "연결됨 · 대화 목록 불러오는 중…" { status = UIMessage("연결됨") }
                     if Date().timeIntervalSince(lastDirectoryRead) >= 45 {
                         Task { await refreshDirectory() }
@@ -459,7 +459,22 @@ final class ChatModel: ObservableObject {
 
     private func disconnectForLogin() {
         connected = false
+        roomListCheckpoint = nil
         status = UIMessage("연결이 끊겼습니다. QR 로그인으로 다시 연결하세요. 작성한 메시지는 유지됩니다.")
+    }
+
+    func refreshRoomList(_ accountID: String) async throws {
+        if let checkpoint = roomListCheckpoint, checkpoint.account == accountID,
+           checkpoint.refreshed.duration(to: .now) < .seconds(20),
+           (try? await backend.hasEvents(accountID, after: checkpoint.cursor)) == false {
+            return
+        }
+        try Task.checkCancellation()
+        let page = try await backend.rooms(accountID)
+        try Task.checkCancellation()
+        guard connected, account?.id == accountID else { return }
+        if rooms != page.items { rooms = page.items }
+        roomListCheckpoint = page.asOfEventCursor.map { (accountID, $0, .now) }
     }
 
     private func reportConnectionError(_ error: Error) {

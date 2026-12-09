@@ -2,11 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 project_dir=$(pwd -P)
-version=0.2.14
+version=0.2.15
 engine=${1:-"$project_dir/Dependencies/wx"}
 output=${2:-"$project_dir/Releases/WeChat-Native-Translator-v$version-macOS.zip"}
 if [[ $# -gt 2 || ! -x "$engine" ]]; then
-    printf '%s\n' 'Usage: bash build.sh [/path/to/verified/wx] [/absolute/path/to/output.zip]' >&2
+    printf '%s\n' 'Usage: bash build.sh [/path/to/optimized/wx] [/absolute/path/to/output.zip]' >&2
     exit 1
 fi
 
@@ -36,7 +36,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleExecutable</key><string>WeChatNativeTranslator</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
-<key>CFBundleVersion</key><string>25</string>
+<key>CFBundleVersion</key><string>26</string>
 <key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>CFBundleLocalizations</key><array><string>en</string><string>ko</string><string>zh-Hans</string></array>
 <key>LSMinimumSystemVersion</key><string>15.0</string>

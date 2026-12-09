@@ -1,0 +1,574 @@
+diff --git a/packages/native-client-rust/crates/wechat-core/src/read_view.rs b/packages/native-client-rust/crates/wechat-core/src/read_view.rs
+index ba78585..d9e6e80 100644
+--- a/packages/native-client-rust/crates/wechat-core/src/read_view.rs
++++ b/packages/native-client-rust/crates/wechat-core/src/read_view.rs
+@@ -92,14 +92,17 @@ impl Core {
+         let permit = pool.permits.clone().acquire_owned().await?;
+         let global = self.read_limit.clone().acquire_owned().await?;
+         let admitted = Instant::now();
++        // Wait asynchronously instead of parked inside a blocking-pool thread.
++        let guard = self.lock_account(account).await?;
++        let locked = Instant::now();
+         let core = self.clone();
+         let account = account.to_owned();
+         let result = tokio::task::spawn_blocking(move || {
+             let working = Instant::now();
+             let mut timing = ReadTimings {
+                 queue: admitted - start,
+-                account: Duration::ZERO,
+-                worker: working - admitted,
++                account: locked - admitted,
++                worker: working - locked,
+                 snapshot: Duration::ZERO,
+                 query: Duration::ZERO,
+                 parallel: false,
+@@ -116,14 +119,10 @@ impl Core {
+                 pool,
+                 cache: Some(cache),
+             };
+-            let waiting = Instant::now();
+-            let guard = tokio::runtime::Handle::current().block_on(core.lock_account(&account))?;
+-            let locked = Instant::now();
+-            timing.account = locked - waiting;
+             // Offline/non-WAL layouts retain the existing serialized adapter.
+             if !core.owns_profile(&account)? {
+                 let result = query(&core);
+-                timing.query = locked.elapsed();
++                timing.query = working.elapsed();
+                 return result.map(|value| (value, timing));
+             }
+             let Ok((location, keys)) = core.profile_location_keys(&account) else {
+@@ -131,7 +130,7 @@ impl Core {
+                 // Keep the old serialized path; profile queries still perform
+                 // their own key/path admission and return the original error.
+                 let result = query(&core);
+-                timing.query = locked.elapsed();
++                timing.query = working.elapsed();
+                 return result.map(|value| (value, timing));
+             };
+             let reader = match slot.cache.as_mut().unwrap().read_snapshot(
+@@ -170,7 +169,7 @@ impl Core {
+             } else {
+                 Some(guard)
+             };
+-            timing.snapshot = locked.elapsed();
++            timing.snapshot = working.elapsed();
+             timing.parallel = parallel;
+             let querying = Instant::now();
+             let result = query(&view);
+diff --git a/packages/native-client-rust/crates/wechat-store/src/account_removal.rs b/packages/native-client-rust/crates/wechat-store/src/account_removal.rs
+index d9e0721..d907cb0 100644
+--- a/packages/native-client-rust/crates/wechat-store/src/account_removal.rs
++++ b/packages/native-client-rust/crates/wechat-store/src/account_removal.rs
+@@ -3,22 +3,8 @@ use super::*;
+
+ impl Store {
+     pub fn remove_account(&self, account: &str) -> Result<()> {
+-        // All account sidecar writes also hold this lock and recheck registration.
+-        let mut registry = self
+-            .db
+-            .lock()
+-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+-        Self::require_registered(&registry, account)?;
+-        let path = self.account_dir(account)?.join("agent/control.sqlite");
+-        if !fs::symlink_metadata(&path)?.is_file() || !wechat_platform::private_path(&path)? {
+-            bail!("invalid account sidecar permissions");
+-        }
+-        let mut admitted = self
+-            .admitted
+-            .lock()
+-            .map_err(|_| anyhow::anyhow!("database admission lock poisoned"))?;
+-        let (control, ()) =
+-            admission::open_prepared(&path, Some(&admitted), Self::prepare_account)?;
++        // Use the same per-account gate as writes until the tombstone commits.
++        self.control(account, |control| {
+         let signed_in: bool = control.query_row("SELECT EXISTS(SELECT 1 FROM runtime WHERE key='account-state') AND NOT EXISTS(SELECT 1 FROM runtime WHERE key='logged-out')", [], |r| r.get(0))?;
+         if signed_in {
+             bail!("account_sign_out_required");
+@@ -27,8 +13,9 @@ impl Store {
+         if pending {
+             bail!("operation_in_progress");
+         }
+-        control.close().map_err(|(_, error)| error)?;
+-        admission::remember(&mut admitted, &path)?;
++        let mut registry = self.db.lock()
++            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
++        Self::require_registered(&registry, account)?;
+         let tx = registry.transaction()?;
+         // Retain profile paths, key references and IDs for recovery and prevent reuse
+         // by an old account-scoped token. Only its display alias becomes available.
+@@ -42,6 +29,7 @@ impl Store {
+         )?;
+         tx.commit()?;
+         Ok(())
++        })
+     }
+ }
+
+diff --git a/packages/native-client-rust/crates/wechat-store/src/admission.rs b/packages/native-client-rust/crates/wechat-store/src/admission.rs
+index 167a67d..54ef391 100644
+--- a/packages/native-client-rust/crates/wechat-store/src/admission.rs
++++ b/packages/native-client-rust/crates/wechat-store/src/admission.rs
+@@ -32,7 +32,7 @@ fn member_path(path: &Path, suffix: &str) -> Result<PathBuf> {
+     Ok(path.with_file_name(name))
+ }
+ impl Family {
+-    fn read(path: &Path) -> Result<Self> {
++    pub(crate) fn read(path: &Path) -> Result<Self> {
+         let mut members = BTreeMap::new();
+         for suffix in SUFFIXES {
+             let name = member_path(path, suffix)?;
+@@ -89,6 +89,72 @@ impl Family {
+         }
+         Ok(true)
+     }
++    // A live SQLite connection already owns file descriptors. Inspect its
++    // family's metadata without opening and closing another descriptor.
++    pub(crate) fn live_unchanged(&self, path: &Path) -> Result<bool> {
++        let mut unchanged = true;
++        for suffix in SUFFIXES {
++            let metadata = self.live_metadata(path, suffix)?;
++            match (self.0.get(suffix), metadata) {
++                (Some(before), Some(after)) if suffix != "-shm" => {
++                    unchanged &=
++                        before.length == after.len() && before.modified == after.modified()?;
++                    #[cfg(unix)]
++                    {
++                        use std::os::unix::fs::MetadataExt;
++                        unchanged &= before.changed == (after.ctime(), after.ctime_nsec());
++                    }
++                }
++                (Some(_), Some(_)) | (None, None) => {}
++                _ => unchanged = false,
++            }
++        }
++        Ok(unchanged)
++    }
++
++    pub(crate) fn refresh_live(&mut self, path: &Path) -> Result<()> {
++        for suffix in SUFFIXES {
++            let metadata = self.live_metadata(path, suffix)?;
++            match (self.0.get_mut(suffix), metadata) {
++                (Some(member), Some(metadata)) => {
++                    member.length = metadata.len();
++                    member.modified = metadata.modified()?;
++                    #[cfg(unix)]
++                    {
++                        use std::os::unix::fs::MetadataExt;
++                        member.changed = (metadata.ctime(), metadata.ctime_nsec());
++                    }
++                }
++                (None, None) => {}
++                _ => {
++                    // A companion was created or removed during a SQLite operation.
++                    *self = Self::read(path)?;
++                    return Ok(());
++                }
++            }
++        }
++        Ok(())
++    }
++
++    fn live_metadata(&self, path: &Path, suffix: &str) -> Result<Option<fs::Metadata>> {
++        let name = member_path(path, suffix)?;
++        let metadata = match fs::symlink_metadata(&name) {
++            Ok(metadata) => Some(metadata),
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !suffix.is_empty() => None,
++            Err(e) => return Err(e.into()),
++        };
++        if let Some(metadata) = &metadata {
++            ensure!(
++                metadata.is_file() && wechat_platform::private_path(&name)?,
++                "invalid account sidecar permissions"
++            );
++        }
++        if let Some(before) = self.0.get(suffix).filter(|_| suffix != "-journal") {
++            ensure!(metadata.is_some() && wechat_platform::same_path_file(&name, &before.file)?,
++                "account sidecar was replaced while open; stop the daemon and preserve the database family");
++        }
++        Ok(metadata)
++    }
+     fn copy_to(&self, source: &Path, destination: &Path) -> Result<()> {
+         for (suffix, member) in &self.0 {
+             let mut input = member.file.try_clone()?;
+diff --git a/packages/native-client-rust/crates/wechat-store/src/lib.rs b/packages/native-client-rust/crates/wechat-store/src/lib.rs
+index 37940d7..6a4f0c9 100644
+--- a/packages/native-client-rust/crates/wechat-store/src/lib.rs
++++ b/packages/native-client-rust/crates/wechat-store/src/lib.rs
+@@ -18,6 +18,7 @@ mod recalls;
+ #[cfg(test)]
+ mod schema_interface_tests;
+ mod settings;
++mod sidecars;
+ pub mod vault;
+ use anyhow::{bail, Context, Result};
+ use fs2::FileExt;
+@@ -148,7 +149,7 @@ pub struct Store {
+     pub root: PathBuf,
+     pub server_id: String,
+     db: Mutex<Connection>,
+-    admitted: Mutex<admission::AdmissionCache>,
++    sidecars: sidecars::Sidecars,
+     _lease: Arc<Lease>,
+     snapshot: Option<(String, Mutex<Connection>)>,
+ }
+@@ -186,7 +187,7 @@ impl Store {
+             root,
+             server_id,
+             db: Mutex::new(db),
+-            admitted: Mutex::new(Default::default()),
++            sidecars: Default::default(),
+             _lease: Arc::new(lease),
+             snapshot: None,
+         })
+diff --git a/packages/native-client-rust/crates/wechat-store/src/operations.rs b/packages/native-client-rust/crates/wechat-store/src/operations.rs
+index eedf5bb..d5175f7 100644
+--- a/packages/native-client-rust/crates/wechat-store/src/operations.rs
++++ b/packages/native-client-rust/crates/wechat-store/src/operations.rs
+@@ -152,10 +152,20 @@ impl Store {
+         Ok(db.execute("UPDATE access_tokens SET revoked=1 WHERE id=?1", [id])? > 0)
+     }
+     pub fn account(&self, id: &str) -> Result<Account> {
+-        self.accounts()?
+-            .into_iter()
+-            .find(|a| a.id == id)
+-            .context("account not found")
++        let db = self
++            .db
++            .lock()
++            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
++        db.query_row(
++            "SELECT id,storage_mode,profile_path,schema_compatibility FROM accounts WHERE id=?1 AND removed_at IS NULL",
++            [id],
++            |r| Ok(Account {
++                id: r.get(0)?,
++                storage_mode: r.get(1)?,
++                profile_path: PathBuf::from(r.get::<_, String>(2)?),
++                schema_compatibility: r.get(3)?,
++            }),
++        ).optional()?.context("account not found")
+     }
+     pub fn create_account(&self, id: &str) -> Result<Account> {
+         self.create_account_with_alias(id, None)
+@@ -208,44 +218,6 @@ impl Store {
+         db.execute("INSERT INTO account_settings(account_id,keys_file) VALUES(?1,?2) ON CONFLICT(account_id) DO UPDATE SET keys_file=excluded.keys_file",params![id,path.to_str().context("keys path must be UTF-8")?])?;
+         Ok(())
+     }
+-    pub(crate) fn control<T>(
+-        &self,
+-        id: &str,
+-        f: impl FnOnce(&mut Connection) -> Result<T>,
+-    ) -> Result<T> {
+-        if let Some((account, db)) = &self.snapshot {
+-            anyhow::ensure!(account == id, "read snapshot account mismatch");
+-            let mut db = db
+-                .lock()
+-                .map_err(|_| anyhow::anyhow!("read snapshot unavailable"))?;
+-            return f(&mut db);
+-        }
+-        self.account(id)?;
+-        // Serialize sidecar operations through the store lock as well as SQLite.
+-        let guard = self
+-            .db
+-            .lock()
+-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+-        // Recheck after taking the registry lock: a removal may have raced admission.
+-        Self::require_registered(&guard, id)?;
+-        let path = self.account_dir(id)?.join("agent/control.sqlite");
+-        let m = fs::symlink_metadata(&path)?;
+-        if !m.is_file() || !wechat_platform::private_path(&path)? {
+-            bail!("invalid account sidecar permissions");
+-        }
+-        let mut admitted = self
+-            .admitted
+-            .lock()
+-            .map_err(|_| anyhow::anyhow!("database admission lock poisoned"))?;
+-        let (mut db, ()) =
+-            crate::admission::open_prepared(&path, Some(&admitted), Self::prepare_account)?;
+-        let result = f(&mut db);
+-        db.close().map_err(|(_, error)| error)?;
+-        if result.is_ok() {
+-            crate::admission::remember(&mut admitted, &path)?;
+-        }
+-        result
+-    }
+     pub(crate) fn prepare_account(db: &mut Connection) -> Result<()> {
+         db.busy_timeout(std::time::Duration::from_secs(2))?;
+         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+diff --git a/packages/native-client-rust/crates/wechat-store/src/read_snapshot.rs b/packages/native-client-rust/crates/wechat-store/src/read_snapshot.rs
+index d79840b..9837a2f 100644
+--- a/packages/native-client-rust/crates/wechat-store/src/read_snapshot.rs
++++ b/packages/native-client-rust/crates/wechat-store/src/read_snapshot.rs
+@@ -27,14 +27,13 @@ impl Store {
+     /// Caller coordinates this admission with profile writes. Registry and account
+     /// read transactions survive until this request-owned Store is dropped.
+     pub fn read_snapshot(self: &Arc<Self>, account: &str) -> Result<Self> {
+-        // Only our admitted operational stores change journal mode. Official
+-        // profile modes are never changed by the reader.
+         self.db
+             .lock()
+             .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?
+             .pragma_update(None, "journal_mode", "WAL")?;
+-        let control = self.control(account, |db| {
+-            db.pragma_update(None, "journal_mode", "WAL")?;
++        // The read transaction is request-owned. Keep only the live WAL
++        // connection that owns its companions open between requests.
++        let control = self.control_for_snapshot(account, |_| {
+             pin(&self.account_dir(account)?.join("agent/control.sqlite"))
+         })?;
+         let db = pin(&self.root.join("registry.sqlite"))?;
+@@ -43,7 +42,7 @@ impl Store {
+             root: self.root.clone(),
+             server_id: self.server_id.clone(),
+             db: Mutex::new(db),
+-            admitted: Mutex::new(Default::default()),
++            sidecars: Default::default(),
+             _lease: self._lease.clone(),
+             snapshot: Some((account.into(), Mutex::new(control))),
+         })
+diff --git a/packages/native-client-rust/crates/wechat-store/src/sidecars.rs b/packages/native-client-rust/crates/wechat-store/src/sidecars.rs
+new file mode 100644
+index 0000000..3b62b07
+--- /dev/null
++++ b/packages/native-client-rust/crates/wechat-store/src/sidecars.rs
+@@ -0,0 +1,240 @@
++//! Admitted connections belong to a single operational sidecar, never to an official profile.
++use super::*;
++use std::collections::BTreeMap;
++
++type Slot = Arc<Mutex<Sidecar>>;
++
++#[derive(Default)]
++struct Sidecar {
++    admission: admission::AdmissionCache,
++    wal: Option<Admitted>,
++}
++#[derive(Default)]
++pub(crate) struct Sidecars(Mutex<BTreeMap<String, Slot>>);
++
++struct Admitted {
++    db: Connection,
++    family: admission::Family,
++}
++
++impl Sidecars {
++    fn slot(&self, id: &str) -> Result<Slot> {
++        let (slot, retired) = {
++            let mut slots = self
++                .0
++                .lock()
++                .map_err(|_| anyhow::anyhow!("sidecar map unavailable"))?;
++            let retired = if slots.len() >= 64 && !slots.contains_key(id) {
++                let idle = slots
++                    .iter()
++                    .find(|(_, slot)| Arc::strong_count(slot) == 1)
++                    .map(|(id, _)| id.clone());
++                idle.and_then(|id| slots.remove(&id))
++            } else {
++                None
++            };
++            (slots.entry(id.into()).or_default().clone(), retired)
++        };
++        // Closing an idle connection can checkpoint WAL. Do it after unlocking the map.
++        drop(retired);
++        Ok(slot)
++    }
++}
++
++impl Store {
++    pub(crate) fn control<T>(
++        &self,
++        id: &str,
++        f: impl FnOnce(&mut Connection) -> Result<T>,
++    ) -> Result<T> {
++        self.control_inner(id, false, f)
++    }
++
++    pub(crate) fn control_for_snapshot<T>(
++        &self,
++        id: &str,
++        f: impl FnOnce(&mut Connection) -> Result<T>,
++    ) -> Result<T> {
++        self.control_inner(id, true, f)
++    }
++
++    fn control_inner<T>(
++        &self,
++        id: &str,
++        retain_wal: bool,
++        f: impl FnOnce(&mut Connection) -> Result<T>,
++    ) -> Result<T> {
++        if let Some((account, db)) = &self.snapshot {
++            anyhow::ensure!(account == id, "read snapshot account mismatch");
++            let mut db = db
++                .lock()
++                .map_err(|_| anyhow::anyhow!("read snapshot unavailable"))?;
++            return f(&mut db);
++        }
++        self.account(id)?;
++        let slot = self.sidecars.slot(id)?;
++        let mut slot = slot
++            .lock()
++            .map_err(|_| anyhow::anyhow!("account sidecar unavailable"))?;
++        // Removal takes the same sidecar mutex. Do not hold the registry mutex
++        // across admission, SQLite work, closing a connection, or a checkpoint.
++        {
++            let registry = self
++                .db
++                .lock()
++                .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
++            Self::require_registered(&registry, id)?;
++        }
++        let path = self.account_dir(id)?.join("agent/control.sqlite");
++        if !retain_wal && slot.wal.is_none() {
++            let (mut db, ()) =
++                admission::open_prepared(&path, Some(&slot.admission), Self::prepare_account)?;
++            let result = f(&mut db);
++            db.close().map_err(|(_, error)| error)?;
++            if result.is_ok() {
++                admission::remember(&mut slot.admission, &path)?;
++            }
++            return result;
++        }
++        let reusable = slot
++            .wal
++            .as_ref()
++            .map(|current| current.family.live_unchanged(&path))
++            .transpose()?
++            .unwrap_or(false);
++        if !reusable {
++            let (db, ()) = admission::open_prepared(
++                &path,
++                if slot.wal.is_some() {
++                    None
++                } else {
++                    Some(&slot.admission)
++                },
++                |db| {
++                    Self::prepare_account(db)?;
++                    Ok(())
++                },
++            )?;
++            // The old snapshot path already enabled WAL on the admitted sidecar.
++            // Do it only when starting this connection, never when opening a cold store for recovery.
++            db.pragma_update(None, "journal_mode", "WAL")?;
++            db.query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
++                row.get::<_, i64>(0)
++            })?;
++            slot.wal = Some(Admitted {
++                db,
++                family: admission::Family::read(&path)?,
++            });
++            slot.admission.clear();
++        }
++        let current = slot.wal.as_mut().expect("admitted sidecar");
++        let result = f(&mut current.db);
++        if result.is_ok() {
++            current.family.refresh_live(&path)?;
++        }
++        result
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::{sync::mpsc, time::Duration};
++
++    #[test]
++    fn live_wal_connection_survives_reads_and_own_writes() {
++        let temp = tempfile::tempdir().unwrap();
++        let store = Arc::new(Store::open(&temp.path().join("data")).unwrap());
++        store.create_account("one").unwrap();
++        store.control_for_snapshot("one", |_| Ok(())).unwrap();
++        store
++            .control("one", |db| {
++                db.execute_batch("CREATE TEMP TABLE connection_marker (id INTEGER);")?;
++                Ok(())
++            })
++            .unwrap();
++        let snapshot = store.read_snapshot("one").unwrap();
++        store.put_runtime("one", "changed", b"new").unwrap();
++        assert_eq!(snapshot.runtime("one", "changed").unwrap(), None);
++        drop(snapshot);
++        store
++            .control("one", |db| {
++                db.query_row("SELECT count(*) FROM connection_marker", [], |r| {
++                    r.get::<_, i64>(0)
++                })?;
++                Ok(())
++            })
++            .unwrap();
++        assert_eq!(
++            store.runtime("one", "changed").unwrap().as_deref(),
++            Some(b"new".as_slice())
++        );
++    }
++
++    #[test]
++    fn observed_external_wal_write_triggers_readmission() {
++        let temp = tempfile::tempdir().unwrap();
++        let store = Store::open(&temp.path().join("data")).unwrap();
++        store.create_account("one").unwrap();
++        store.control_for_snapshot("one", |_| Ok(())).unwrap();
++        store
++            .control("one", |db| {
++                db.execute_batch("CREATE TEMP TABLE connection_marker (id INTEGER);")?;
++                Ok(())
++            })
++            .unwrap();
++        let path = store
++            .account_dir("one")
++            .unwrap()
++            .join("agent/control.sqlite");
++        let writer = Connection::open(&path).unwrap();
++        writer
++            .execute(
++                "INSERT INTO runtime(key,value) VALUES ('external',?1)",
++                [b"changed".as_slice()],
++            )
++            .unwrap();
++        assert_eq!(
++            store.runtime("one", "external").unwrap().as_deref(),
++            Some(b"changed".as_slice())
++        );
++        store.control("one", |db| {
++            let marker: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_temp_schema WHERE name='connection_marker')", [], |r| r.get(0))?;
++            assert!(!marker, "changed WAL must not reuse the previously admitted connection");
++            Ok(())
++        }).unwrap();
++    }
++
++    #[test]
++    fn slow_sidecar_does_not_hold_registry_or_other_account() {
++        let temp = tempfile::tempdir().unwrap();
++        let store = Arc::new(Store::open(&temp.path().join("data")).unwrap());
++        store.create_account("one").unwrap();
++        store.create_account("two").unwrap();
++        let (entered, ready) = mpsc::channel();
++        let (release, wait) = mpsc::channel();
++        let blocked = store.clone();
++        let writer = std::thread::spawn(move || {
++            blocked.control("one", |_| {
++                entered.send(())?;
++                wait.recv_timeout(Duration::from_secs(5))?;
++                Ok(())
++            })
++        });
++        ready.recv_timeout(Duration::from_secs(5)).unwrap();
++        let other = store.clone();
++        let (done, completed) = mpsc::channel();
++        let reader = std::thread::spawn(move || {
++            done.send((
++                other.accounts().unwrap().len(),
++                other.runtime("two", "none").unwrap(),
++            ))
++            .unwrap();
++        });
++        let result = completed.recv_timeout(Duration::from_secs(2));
++        release.send(()).unwrap();
++        assert_eq!(result.unwrap(), (2, None));
++        writer.join().unwrap().unwrap();
++        reader.join().unwrap();
++    }
++}

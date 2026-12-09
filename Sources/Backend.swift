@@ -1,7 +1,17 @@
 import Foundation
 import UniformTypeIdentifiers
 
-struct Page<Item: Decodable>: Decodable { let items: [Item]; let nextCursor: String? }
+struct Page<Item: Decodable>: Decodable {
+    let items: [Item]
+    let nextCursor: String?
+    let asOfEventCursor: String?
+
+    init(items: [Item], nextCursor: String?, asOfEventCursor: String? = nil) {
+        self.items = items
+        self.nextCursor = nextCursor
+        self.asOfEventCursor = asOfEventCursor
+    }
+}
 struct Account: Decodable { let id: String; let authenticated: Bool? }
 struct RoomAvatarMember: Decodable, Identifiable, Equatable { let id: String }
 struct RoomMessageSummary: Decodable, Equatable {
@@ -327,12 +337,18 @@ final class Backend {
         return bytes
     }
 
-    func rooms(_ account: String) async throws -> [Room] {
+    func rooms(_ account: String) async throws -> (items: [Room], asOfEventCursor: String?) {
         try await allPages(Room.self, "/accounts/\(part(account))/threads")
     }
 
+    func hasEvents(_ account: String, after cursor: String) async throws -> Bool {
+        struct EventMarker: Decodable { let cursor: String }
+        let page = try await decode(Page<EventMarker>.self, "/accounts/\(part(account))/events?after=\(part(cursor))&limit=1")
+        return !page.items.isEmpty
+    }
+
     func contacts(_ account: String) async throws -> [Contact] {
-        try await allPages(Contact.self, "/accounts/\(part(account))/contacts")
+        try await allPages(Contact.self, "/accounts/\(part(account))/contacts").items
     }
 
     func wechatContactName(_ account: String, id: String) async throws -> String {
@@ -350,7 +366,7 @@ final class Backend {
     }
 
     func groups(_ account: String) async throws -> [GroupRoom] {
-        try await allPages(GroupRoom.self, "/accounts/\(part(account))/groups")
+        try await allPages(GroupRoom.self, "/accounts/\(part(account))/groups").items
     }
 
     func refreshGroup(_ account: String, _ group: String) async throws -> Operation {
@@ -362,7 +378,7 @@ final class Backend {
     }
 
     func groupRoster(_ account: String, _ group: String) async throws -> [GroupMember] {
-        try await allPages(GroupMember.self, "/accounts/\(part(account))/groups/\(part(group))/members")
+        try await allPages(GroupMember.self, "/accounts/\(part(account))/groups/\(part(group))/members").items
     }
 
     func addGroupMembers(_ account: String, group: String, members: [String], key: String) async throws -> Operation {
@@ -597,20 +613,22 @@ final class Backend {
         return body
     }
 
-    private func allPages<Item: Decodable & Identifiable>(_ type: Item.Type, _ path: String) async throws -> [Item] {
+    private func allPages<Item: Decodable & Identifiable>(_ type: Item.Type, _ path: String) async throws -> (items: [Item], asOfEventCursor: String?) {
         var items: [Item] = []
         var seenItems: Set<Item.ID> = []
         var cursor: String?
+        var asOfEventCursor: String?
         var seenCursors: Set<String> = []
         repeat {
             try Task.checkCancellation()
             let suffix = cursor.map { "&cursor=" + part($0) } ?? ""
             let page = try await decode(Page<Item>.self, path + "?limit=200" + suffix)
+            if cursor == nil { asOfEventCursor = page.asOfEventCursor }
             items.append(contentsOf: page.items.filter { seenItems.insert($0.id).inserted })
             cursor = page.nextCursor
             if let cursor, !seenCursors.insert(cursor).inserted { throw ConnectionError.invalidResponse }
         } while cursor != nil
-        return items
+        return (items, asOfEventCursor)
     }
 
     private func operationPath(_ account: String, _ id: String) -> String {

@@ -14,6 +14,7 @@ final class SendFixture: URLProtocol {
     static var uploads = 0
     static var messageReads = 0
     static var published = false
+    static var incoming = false
     static var acceptAfter: ContinuousClock.Instant?
     static var timeOutPost = false
     static var timeOutCheck = false
@@ -24,6 +25,7 @@ final class SendFixture: URLProtocol {
         lock.lock(); defer { lock.unlock() }
         states = values; checks = 0; keys = []; sendCount = 0; failure = false; wrongID = false
         wrongDestination = false; uploads = 0; messageReads = 0; published = false
+        incoming = false
         acceptAfter = nil; timeOutPost = false; timeOutCheck = false
         receiptLookups = 0; sentText = nil
     }
@@ -53,8 +55,9 @@ final class SendFixture: URLProtocol {
             result = ["id": "source"]
         } else if path.hasSuffix("/messages") {
             Self.messageReads += 1
-            result = ["items": Self.published ? [["id": "accepted-message", "threadId": "fixture-room", "type": 1,
-                "direction": "outgoing", "body": "Synthetic sent message"]] : []]
+            result = ["items": Self.published ? [["id": Self.incoming ? "incoming-message" : "accepted-message",
+                "threadId": "fixture-room", "type": 1, "direction": Self.incoming ? "incoming" : "outgoing",
+                "body": "Synthetic message"]] : []]
         } else if path.contains("/sends") || path.contains("/jobs/") {
             let body = post ? payload() : [:]
             let media = path.contains("/jobs/") || body["sourceId"] != nil
@@ -184,6 +187,8 @@ final class SendFixture: URLProtocol {
         check(model.attachments["fixture-room"] == nil && SendFixture.uploads == 1 && SendFixture.keys.count == 2 && Set(SendFixture.keys).count == 1,
               "file retry reuses upload and request key")
 
+        // Let the post-send refresh burst end before measuring an idle incoming message.
+        try await Task.sleep(for: .milliseconds(2100))
         // Exercise the actual ChatView polling task: it must wake from its two-second idle sleep.
         SendFixture.reset(["queued", "submitting", "accepted"])
         model.updateDraft("", edit: nil, in: "fixture-room")
@@ -197,10 +202,20 @@ final class SendFixture: URLProtocol {
         while SendFixture.messageReads == 0 && clock.now < watchDeadline { try await Task.sleep(for: .milliseconds(20)) }
         check(SendFixture.messageReads > 0 && model.messages.isEmpty, "actual chat view starts its idle message watcher")
         try await Task.sleep(for: .milliseconds(100))
+        SendFixture.incoming = true
+        SendFixture.published = true
+        let arrival = clock.now
+        while model.messages.last?.id != "incoming-message" && clock.now < arrival + .milliseconds(2600) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        check(model.messages.last?.id == "incoming-message" && model.messages.last?.outgoing == false,
+              "open chat receives an incoming message on the existing two-second cadence")
+        print("METRIC synthetic incoming availability to ChatView update: \(arrival.duration(to: clock.now))")
+        SendFixture.reset(["queued", "submitting", "accepted"])
         model.updateDraft("Synthetic live view send", edit: nil, in: "fixture-room")
         await model.send()
         let visibleStart = clock.now
-        while model.messages.isEmpty && clock.now < visibleStart + .seconds(1) { try await Task.sleep(for: .milliseconds(20)) }
+        while model.messages.last?.id != "accepted-message" && clock.now < visibleStart + .seconds(1) { try await Task.sleep(for: .milliseconds(20)) }
         print("METRIC accepted → visible in actual ChatView: \(visibleStart.duration(to: clock.now))")
         check(model.messages.last?.id == "accepted-message", "accepted send refreshes actual chat view without waiting two seconds")
 

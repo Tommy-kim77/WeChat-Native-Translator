@@ -7,9 +7,9 @@ An independent WeChat client for macOS and Windows with built-in translation. It
 | 운영체제 | 지원 환경 | 실행 파일 | 안내 |
 | --- | --- | --- | --- |
 | Windows v0.1.36 | Windows 10/11 x64 | [Windows EXE 다운로드](https://github.com/Tommy-kim77/WeChat-Native-Translator/releases/download/windows-v0.1.36/WeChat-Native-Translator-Windows-v0.1.36-x64.exe) | [Windows 사용 방법](#windows-v0136-사용-방법) |
-| macOS v0.2.14 | Apple Silicon, macOS 15 이상 | [macOS ZIP 다운로드](https://github.com/Tommy-kim77/WeChat-Native-Translator/releases/download/macos-v0.2.14/WeChat-Native-Translator-v0.2.14-macOS.zip) | [macOS 릴리스](https://github.com/Tommy-kim77/WeChat-Native-Translator/releases/tag/macos-v0.2.14) |
+| macOS v0.2.15 | Apple Silicon, macOS 15 이상 | [macOS ZIP 다운로드](https://github.com/Tommy-kim77/WeChat-Native-Translator/releases/download/macos-v0.2.15/WeChat-Native-Translator-v0.2.15-macOS.zip) | [macOS 릴리스](https://github.com/Tommy-kim77/WeChat-Native-Translator/releases/tag/macos-v0.2.15) |
 
-[macOS v0.2.14 소스](https://github.com/Tommy-kim77/WeChat-Native-Translator/tree/codex/release/v0.2.14) · [Windows v0.1.36 소스](https://github.com/Tommy-kim77/WeChat-Native-Translator/tree/codex/windows/v0.1.36/windows)
+[macOS v0.2.15 소스](https://github.com/Tommy-kim77/WeChat-Native-Translator/tree/codex/release/v0.2.15) · [Windows v0.1.36 소스](https://github.com/Tommy-kim77/WeChat-Native-Translator/tree/codex/windows/v0.1.36/windows)
 
 ## Windows v0.1.36 사용 방법
 
@@ -34,13 +34,14 @@ Windows 릴리스 페이지의 **Assets**에서도 동일한 EXE를 받을 수 �
 
 ## Build on macOS
 
-Version 0.2.14 targets Apple Silicon and macOS 15 or later. Install the Xcode command-line tools and obtain the Apple Silicon `wx` binary from [Agent WeChat v2.3.0](https://github.com/thisnick/agent-wechat/releases/tag/v2.3.0). Follow the upstream [binary verification instructions](https://thisnick.github.io/agent-wechat/setup/install/) and make the downloaded file executable. From this directory run:
+Version 0.2.15 targets Apple Silicon and macOS 15 or later. Install the Xcode command-line tools and Rust 1.93.1 via rustup. The engine build applies the included sidecar performance patch to the pinned [Agent WeChat v2.3.0 source](https://github.com/thisnick/agent-wechat/tree/3abec1e85c681674bc744bb28c272e71a68a660e).
 
 ```sh
-bash build.sh /absolute/path/to/wx-v2.3.0-darwin-arm64
+bash Tools/build-wx-macos.sh
+bash build.sh
 ```
 
-The build prints the app bundle path and saves the ZIP under `Releases/` by default. The app filename and window title include the version. Pass a second argument to choose another ZIP path. If the verified engine is already at `Dependencies/wx`, run `bash build.sh` without arguments. The script signs the app ad hoc for local development. Public macOS binary distribution is a separate release step.
+The engine build writes `Dependencies/wx-macos-optimized`. The app build defaults to that engine and saves the ZIP under `Releases/`. The app filename and window title include the version. Pass an engine path or a second argument for an alternate ZIP path when needed. The build signs the app ad hoc.
 
 Open the built app, scan its QR code with the WeChat mobile app, and approve sign-in. Apple Translation may prompt you to download the languages you use. The app stores its engine profile under `~/Library/Application Support/WeChat Native Translator`. Keep that directory private, as it contains local account and chat data. A fresh profile displays the history synced to that profile.
 

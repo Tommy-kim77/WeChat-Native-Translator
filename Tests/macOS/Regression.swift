@@ -7,6 +7,9 @@ final class FixtureProtocol: URLProtocol {
     static var authenticated = true
     static var accountStatus = 200
     static var sentTexts: [String] = []
+    static var roomReads = 0
+    static var roomVersion = 1
+    static var eventStatus = 200
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "fixture.invalid" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
@@ -18,6 +21,14 @@ final class FixtureProtocol: URLProtocol {
         if path.hasSuffix("/accounts") {
             code = Self.accountStatus
             object = ["items": [["id": "fixture", "authenticated": Self.authenticated]]]
+        } else if path.hasSuffix("/threads") {
+            Self.roomReads += 1
+            object = ["items": [["id": "fixture-room", "displayName": "Room \(Self.roomVersion)", "unreadCount": 0]],
+                      "asOfEventCursor": String(Self.roomVersion)]
+        } else if path.hasSuffix("/events") {
+            code = Self.eventStatus
+            let cursor = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "after" }?.value
+            object = ["items": cursor == String(Self.roomVersion) ? [] : [["cursor": String(Self.roomVersion)]]]
         } else if path.hasSuffix("/sends") {
             var body = request.httpBody ?? Data()
             if body.isEmpty, let stream = request.httpBodyStream {
@@ -63,6 +74,17 @@ final class FixtureProtocol: URLProtocol {
         let model = ChatModel(preferences: preferences, preferredLanguages: ["ko"], backend: backend)
         model.account = Account(id: "fixture", authenticated: true)
         model.connected = true
+        try await model.refreshRoomList("fixture")
+        try await model.refreshRoomList("fixture")
+        check(FixtureProtocol.roomReads == 1 && model.rooms.first?.displayName == "Room 1", "idle list refresh reuses the last event boundary")
+        FixtureProtocol.roomVersion = 2
+        try await model.refreshRoomList("fixture")
+        check(FixtureProtocol.roomReads == 2 && model.rooms.first?.displayName == "Room 2", "a new event refreshes the list on the next poll")
+        FixtureProtocol.roomVersion = 3
+        FixtureProtocol.eventStatus = 410
+        try await model.refreshRoomList("fixture")
+        check(FixtureProtocol.roomReads == 3 && model.rooms.first?.displayName == "Room 3", "expired event cursor recovers through a full list read")
+        FixtureProtocol.eventStatus = 200
         model.select("fixture-room")
         struct LanguageCase: Decodable { let text: String; let target: String; let translate: Bool }
         let cases = try JSONDecoder().decode([LanguageCase].self, from: Data(contentsOf: URL(fileURLWithPath: "Tests/outgoing-language-cases.json")))
